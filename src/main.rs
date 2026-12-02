@@ -54,6 +54,12 @@ enum Cmd {
     Plan,
     /// One-call snapshot: config, endpoints, skills, routes, plan, and health.
     Status,
+    /// Compare what a set of endpoints carries and list skills they do not share.
+    Audit {
+        /// Endpoints to compare (default: every declared endpoint).
+        #[arg(long = "endpoint", value_name = "NAME")]
+        endpoint: Vec<String>,
+    },
     /// Repair declared links without vacuuming or changing declarations.
     Repair {
         /// Limit repair to one skill.
@@ -322,6 +328,7 @@ enum ActionKind {
     Link,
     Relink,
     Unlink,
+    Cleanup,
     Conflict,
     Error,
 }
@@ -597,6 +604,18 @@ fn plan(cfg: &Config) -> Result<Vec<Action>> {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let p = entry.path();
+                if is_backup_litter(&p) {
+                    out.push(Action {
+                        action: ActionKind::Cleanup,
+                        destructive: true,
+                        skill: backup_base(&name).unwrap_or(&name).to_string(),
+                        endpoint: ep_name.clone(),
+                        destination: p,
+                        source: None,
+                        detail: Some("dangling backup from an earlier sync --force".into()),
+                    });
+                    continue;
+                }
                 if !declared.contains(name.as_str()) && is_managed_link(&p, cfg) {
                     out.push(Action {
                         action: ActionKind::Unlink,
@@ -613,14 +632,146 @@ fn plan(cfg: &Config) -> Result<Vec<Action>> {
     }
     Ok(out)
 }
+/// The manifest can be loaded from a copy (the ~/.config fallback, or an old
+/// SKILLFLEET_CONFIG) while the library carries its own committed manifest. A
+/// stale copy silently plans against a different routing table, so say so on
+/// stderr — JSON on stdout stays clean.
+fn config_divergence(cfg: &Config, used: &Path) -> Option<String> {
+    let canonical = cfg.library_dir().join("skillfleet.toml");
+    if !canonical.is_file() {
+        return None;
+    }
+    let same = match (fs::canonicalize(&canonical), fs::canonicalize(used)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => canonical == *used,
+    };
+    if same {
+        return None;
+    }
+    let other = load(&canonical).ok()?;
+    let identical = other.skills.len() == cfg.skills.len()
+        && other.endpoints.len() == cfg.endpoints.len()
+        && other.skills.keys().eq(cfg.skills.keys())
+        && other.endpoints.keys().eq(cfg.endpoints.keys());
+    if identical {
+        return None;
+    }
+    Some(format!(
+        "loaded {} ({} skills, {} endpoints) but the library manifest {} has {} skills, {} endpoints; the library copy is canonical — pass --config {} or point {} at it",
+        used.display(),
+        cfg.skills.len(),
+        cfg.endpoints.len(),
+        canonical.display(),
+        other.skills.len(),
+        other.endpoints.len(),
+        canonical.display(),
+        used.display()
+    ))
+}
+
+/// One skill's presence across the audited endpoints.
+struct AuditRow {
+    skill: String,
+    present: Vec<String>,
+    missing: Vec<String>,
+}
+
+fn audit_document(cfg: &Config, selected: &[String]) -> (Vec<AuditRow>, serde_json::Value) {
+    let mut rows = Vec::new();
+    for (name, skill) in &cfg.skills {
+        let present: Vec<String> = selected
+            .iter()
+            .filter(|e| skill.targets.contains(*e))
+            .cloned()
+            .collect();
+        if present.is_empty() {
+            continue;
+        }
+        let missing: Vec<String> = selected
+            .iter()
+            .filter(|e| !skill.targets.contains(*e))
+            .cloned()
+            .collect();
+        rows.push(AuditRow {
+            skill: name.clone(),
+            present,
+            missing,
+        });
+    }
+    let counts: BTreeMap<String, usize> = selected
+        .iter()
+        .map(|e| {
+            let count = cfg
+                .skills
+                .values()
+                .filter(|s| s.targets.contains(e))
+                .count();
+            (e.clone(), count)
+        })
+        .collect();
+    let matrix: Vec<_> = rows
+        .iter()
+        .map(|r| serde_json::json!({"skill": r.skill, "present": r.present}))
+        .collect();
+    let not_shared: Vec<_> = rows
+        .iter()
+        .filter(|r| !r.missing.is_empty())
+        .map(|r| serde_json::json!({"skill": r.skill, "present": r.present, "missing": r.missing}))
+        .collect();
+    let orphans: Vec<_> = cfg
+        .skills
+        .iter()
+        .filter(|(_, s)| s.targets.is_empty())
+        .map(|(n, _)| n.clone())
+        .collect();
+    let data = serde_json::json!({
+        "endpoints": selected,
+        "counts": counts,
+        "matrix": matrix,
+        "not_shared": not_shared,
+        "orphans": orphans,
+    });
+    (rows, data)
+}
+
 fn backup_path(dst: &Path) -> PathBuf {
-    let mut p = dst.with_extension("skillfleet-backup");
+    // Append the marker to the whole file name. `with_extension` replaces the
+    // last dot-separated component, so "foo.bar" would back up to
+    // "foo.skillfleet-backup" and the backup could no longer be tied to its skill.
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let base = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut p = parent.join(format!("{base}.skillfleet-backup"));
     let mut n = 1;
     while p.exists() {
-        p = dst.with_extension(format!("skillfleet-backup-{n}"));
+        p = parent.join(format!("{base}.skillfleet-backup-{n}"));
         n += 1;
     }
     p
+}
+
+fn backup_base(name: &str) -> Option<&str> {
+    name.find(".skillfleet-backup").map(|i| &name[..i])
+}
+
+/// `sync --force` renames a conflicting real path to `<name>.skillfleet-backup`
+/// (then `-1`, `-2`, ...). A backup whose target no longer resolves cannot be
+/// read by any agent, but it used to be invisible to plan/doctor and lingered
+/// forever. Report it so sync can remove it; never touch a backup that resolves.
+fn is_backup_litter(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !name.contains(".skillfleet-backup") {
+        return false;
+    }
+    let is_symlink = fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    is_symlink && fs::canonicalize(path).is_err()
 }
 fn delete_skill(
     cfg: &mut Config,
@@ -813,7 +964,7 @@ fn apply_actions(actions: Vec<Action>, force: bool) -> Result<Vec<Action>> {
                 fs::remove_file(&a.destination)?;
                 symlink(src, &a.destination)?;
             }
-            ActionKind::Unlink => fs::remove_file(&a.destination)?,
+            ActionKind::Unlink | ActionKind::Cleanup => fs::remove_file(&a.destination)?,
             ActionKind::Conflict if force => {
                 let src = a.source.as_ref().unwrap();
                 if !src.join("SKILL.md").is_file() {
@@ -1100,6 +1251,7 @@ fn action_label(kind: ActionKind) -> &'static str {
         ActionKind::Link => "link",
         ActionKind::Relink => "relink",
         ActionKind::Unlink => "unlink",
+        ActionKind::Cleanup => "cleanup",
         ActionKind::Conflict => "conflict",
         ActionKind::Error => "error",
     }
@@ -1244,6 +1396,9 @@ fn execute(cli: Cli) -> Result<Outcome> {
         return uninstall_command(yes);
     }
     let mut cfg = load(&path)?;
+    if let Some(warning) = config_divergence(&cfg, &path) {
+        eprintln!("warning: {warning}");
+    }
     let mut outcome = match cli.command {
         Cmd::Init { .. } => unreachable!(),
         Cmd::Completions { .. } | Cmd::Man => unreachable!("handled before config load"),
@@ -1599,6 +1754,50 @@ fn execute(cli: Cli) -> Result<Outcome> {
                     if healthy { "ok" } else { "needs-sync" },
                     pending
                 ),
+                mutated: false,
+                hint: None,
+            }
+        }
+        Cmd::Audit { endpoint } => {
+            let selected: Vec<String> = if endpoint.is_empty() {
+                cfg.endpoints.keys().cloned().collect()
+            } else {
+                endpoint.clone()
+            };
+            ensure_targets(&cfg, &selected)?;
+            let (rows, data) = audit_document(&cfg, &selected);
+            let per_endpoint = selected
+                .iter()
+                .map(|e| {
+                    let count = cfg
+                        .skills
+                        .values()
+                        .filter(|s| s.targets.contains(e))
+                        .count();
+                    format!("{e}={count}")
+                })
+                .collect::<Vec<_>>()
+                .join("  ");
+            let shared = rows.iter().filter(|r| r.missing.is_empty()).count();
+            let mut human = vec![
+                format!("endpoints  {per_endpoint}"),
+                format!(
+                    "skills     {} carried by these endpoints, {shared} shared by all",
+                    rows.len()
+                ),
+            ];
+            for row in rows.iter().filter(|r| !r.missing.is_empty()) {
+                human.push(format!(
+                    "not shared {} (present: {} | missing: {})",
+                    row.skill,
+                    row.present.join(", "),
+                    row.missing.join(", ")
+                ));
+            }
+            Outcome {
+                command: "audit".into(),
+                data,
+                human: human.join("\n"),
                 mutated: false,
                 hint: None,
             }
@@ -2408,7 +2607,11 @@ mod tests {
         // process CWD, or links silently point at <endpoint>/skills/<name>.
         assert_eq!(cfg.library_dir(), std::fs::canonicalize(&library).unwrap());
         let src = source_path(&cfg, cfg.skills.get("alpha").unwrap(), Some("agent"));
-        assert!(src.is_absolute(), "source must be absolute: {}", src.display());
+        assert!(
+            src.is_absolute(),
+            "source must be absolute: {}",
+            src.display()
+        );
 
         apply(&cfg, false).unwrap();
         let link = endpoint.join("alpha");
@@ -3149,5 +3352,154 @@ mod tests {
         .unwrap();
         let not_found = format!("{:#}", run(&["skill", "show", "ghost"]).unwrap_err());
         assert!(not_found.contains("skill not found: ghost"), "{not_found}");
+    }
+
+    fn litter_fixture() -> (tempfile::TempDir, Config) {
+        let temp = tempfile::tempdir().unwrap();
+        let library = temp.path().join("library");
+        let endpoint = temp.path().join("endpoint");
+        let source = library.join("skills/alpha");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&endpoint).unwrap();
+        std::fs::write(source.join("SKILL.md"), "# alpha").unwrap();
+        // The litter this test reproduces: a stale symlink squatting a declared
+        // destination, which sync --force moves aside to *.skillfleet-backup.
+        symlink(Path::new("../gone"), endpoint.join("alpha")).unwrap();
+        let mut cfg = Config {
+            schema: 1,
+            library,
+            endpoints: BTreeMap::new(),
+            skills: BTreeMap::new(),
+            resolved_library: PathBuf::new(),
+        };
+        cfg.endpoints.insert(
+            "agent".into(),
+            Endpoint {
+                path: endpoint,
+                vacuum: false,
+            },
+        );
+        cfg.skills.insert(
+            "alpha".into(),
+            Skill {
+                source: "skills/alpha".into(),
+                source_overrides: BTreeMap::new(),
+                targets: vec!["agent".into()],
+                remote: None,
+            },
+        );
+        (temp, cfg)
+    }
+
+    #[test]
+    fn force_sync_backup_litter_is_reported_and_cleaned() {
+        let (_temp, cfg) = litter_fixture();
+        // The conflict is backed up beside the destination, then linked.
+        apply(&cfg, true).unwrap();
+        let backup = cfg.endpoints["agent"].path.join("alpha.skillfleet-backup");
+        assert!(backup.is_symlink());
+
+        // A dead backup used to be invisible: plan showed all-ok and doctor
+        // stayed green. It must now be planned for removal.
+        let actions = plan(&cfg).unwrap();
+        let cleanup: Vec<_> = actions
+            .iter()
+            .filter(|a| a.action == ActionKind::Cleanup)
+            .collect();
+        assert_eq!(cleanup.len(), 1, "{actions:?}");
+        assert_eq!(cleanup[0].skill, "alpha");
+        assert!(
+            actions
+                .iter()
+                .all(|a| a.action == ActionKind::Ok || a.action == ActionKind::Cleanup)
+        );
+
+        apply(&cfg, false).unwrap();
+        assert!(!backup.is_symlink());
+        assert!(
+            plan(&cfg)
+                .unwrap()
+                .iter()
+                .all(|a| a.action == ActionKind::Ok)
+        );
+    }
+
+    #[test]
+    fn backup_litter_never_touches_a_resolving_backup() {
+        let (_temp, cfg) = litter_fixture();
+        let endpoint = cfg.endpoints["agent"].path.clone();
+        let source = cfg.library.join("skills/alpha");
+        // A backup that still resolves may hold the only copy of something.
+        symlink(&source, endpoint.join("alpha.skillfleet-backup")).unwrap();
+        assert!(
+            plan(&cfg)
+                .unwrap()
+                .iter()
+                .all(|a| a.action != ActionKind::Cleanup)
+        );
+    }
+
+    #[test]
+    fn backup_path_keeps_dotted_skill_names_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let dst = temp.path().join("foo.bar");
+        assert_eq!(
+            backup_path(&dst),
+            temp.path().join("foo.bar.skillfleet-backup")
+        );
+    }
+
+    #[test]
+    fn divergence_warning_flags_a_stale_copy_of_the_library_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_inner, cfg) = litter_fixture();
+        let library = cfg.library.clone();
+        std::fs::create_dir_all(&library).unwrap();
+        let canonical = library.join("skillfleet.toml");
+        save(&canonical, &cfg).unwrap();
+        let loaded = load(&canonical).unwrap();
+        // The canonical manifest never warns about itself, and a faithful copy
+        // is not a footgun either.
+        assert!(config_divergence(&loaded, &canonical).is_none());
+        let copy = temp.path().join("copy.toml");
+        save(&copy, &loaded).unwrap();
+        assert!(config_divergence(&load(&copy).unwrap(), &copy).is_none());
+        // A copy that lost a route does warn.
+        let mut stale = load(&copy).unwrap();
+        stale.skills.clear();
+        save(&copy, &stale).unwrap();
+        let warning = config_divergence(&load(&copy).unwrap(), &copy).expect("divergence");
+        assert!(warning.contains("library copy is canonical"), "{warning}");
+    }
+
+    #[test]
+    fn audit_lists_skills_an_endpoint_set_does_not_share() {
+        let (_temp, mut cfg) = litter_fixture();
+        cfg.skills.get_mut("alpha").unwrap().targets = vec!["agent".into(), "other".into()];
+        cfg.endpoints.insert(
+            "other".into(),
+            Endpoint {
+                path: cfg.endpoints["agent"].path.clone(),
+                vacuum: false,
+            },
+        );
+        cfg.skills.insert(
+            "beta".into(),
+            Skill {
+                source: "skills/beta".into(),
+                source_overrides: BTreeMap::new(),
+                targets: vec!["agent".into()],
+                remote: None,
+            },
+        );
+        let selected = vec!["agent".to_string(), "other".to_string()];
+        let (rows, data) = audit_document(&cfg, &selected);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(data["counts"]["agent"], 2);
+        assert_eq!(data["counts"]["other"], 1);
+        let not_shared = data["not_shared"].as_array().unwrap();
+        assert_eq!(not_shared.len(), 1);
+        assert_eq!(not_shared[0]["skill"], "beta");
+        assert_eq!(not_shared[0]["missing"][0], "other");
     }
 }

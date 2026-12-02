@@ -1,4 +1,4 @@
-VERSION  := 0.5.1
+VERSION  := 0.5.2
 PREFIX  ?= $(HOME)/.local
 BINDIR  ?= $(PREFIX)/bin
 MANDIR  ?= $(PREFIX)/share/man/man1

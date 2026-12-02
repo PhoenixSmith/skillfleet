@@ -36,6 +36,14 @@ skillfleet --json plan
 
 JSON mode emits one versioned success or error envelope. Treat exit 1 as an operation/verification failure and exit 2 as invalid usage; parse `error.code`, not human text.
 
+Before assuming endpoints are interchangeable, ask what they actually share:
+
+```bash
+skillfleet --json audit --endpoint claude --endpoint antigravity --endpoint pi
+```
+
+`audit` is read-only. It prints per-endpoint route counts, the skill x endpoint matrix, and every skill the selected endpoints do not all carry. Intentional harness variants appear there too — read the list, do not "fix" it blindly. `doctor` only proves declared routes resolve; it has no notion of completeness.
+
 Route explicitly by setting, adding, or removing targets. For an atomic agent mutation, use global `--sync --verify` (`--verify` implies sync):
 
 ```bash
@@ -96,6 +104,13 @@ skillfleet --json --verify repair --skill <name> --endpoint <endpoint>
 
 `unroute` is the canonical endpoint-removal command; `route-remove` remains a hidden compatibility alias. Global deletion requires explicit `--global`, refuses external/shared sources and conflicting endpoint paths, and reports removed paths in JSON.
 
+## Backups and cleanup
+
+`sync --force` moves a conflicting path aside to `<name>.skillfleet-backup` (then `-1`, `-2`) before linking. Two consequences:
+
+- A backup that is a **dangling symlink** holds nothing. `plan` reports it as `cleanup`, and `sync` removes it, so a force sync converges without manual `rm`.
+- A backup that still resolves, or that is a real file/directory, is left alone on purpose: it may be the only copy of someone's work. It is intentionally not reported, so after a force sync over a real path, review the endpoint and delete the backup yourself.
+
 ## Safety rules
 
 1. Use CLI commands, not direct manifest edits, unless repairing a malformed config.
@@ -111,6 +126,8 @@ skillfleet --json --verify repair --skill <name> --endpoint <endpoint>
 ## Machine-readable behavior
 
 Use global `--json` for discovery, plan, and doctor output. Commands are non-interactive and return nonzero on failure. Do not scrape human tables when JSON is available.
+
+When the manifest in use is not the library's own `skillfleet.toml` and the two disagree, every command prints a one-line warning to stderr; stdout (including JSON) is unaffected. Treat that warning as "this routing table is stale; the library copy is canonical".
 
 Config resolution: `SKILLFLEET_CONFIG` or `--config` always wins; otherwise the CLI and TUI walk up from the working directory for a repo-local `skillfleet.toml` (a manifest committed beside the library is picked up automatically), falling back to `~/.config/skillfleet/skillfleet.toml`. `skillfleet init` writes the manifest at `{library}/skillfleet.toml` when no explicit path is given, so the routing config is versioned with the skills. Point-invariant helpers (cron, CI, agents) should still pass the config or set `SKILLFLEET_CONFIG` explicitly rather than depend on the working directory.
 
